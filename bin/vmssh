@@ -1,0 +1,829 @@
+#!/usr/bin/env bash
+# vmssh - one SSH entry point for every local hypervisor.
+#
+# The program itself knows nothing about QEMU, libvirt, VirtualBox or quickemu.
+# It loads lib/backends/*.sh and talks to them through one fixed contract, so
+# adding a hypervisor is adding a file.
+set -uo pipefail
+shopt -s nullglob
+LC_ALL=C
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+VMSSH_ROOT=$(dirname "$(dirname "$SELF")")
+
+# Resolve lib/ in three places, in order: next to the script (a clone), the
+# prefix layout written by install.sh, and an explicit override.
+if [ -n "${VMSSH_LIB_DIR:-}" ]; then
+  VMSSH_LIB="$VMSSH_LIB_DIR"
+elif [ -d "$VMSSH_ROOT/lib/core" ]; then
+  VMSSH_LIB="$VMSSH_ROOT/lib"
+elif [ -d "$VMSSH_ROOT/lib/vmssh/core" ]; then
+  VMSSH_LIB="$VMSSH_ROOT/lib/vmssh"
+else
+  printf 'vmssh: cannot find lib/; reinstall or set VMSSH_LIB_DIR\n' >&2
+  exit 1
+fi
+VERSION=1.0.0
+
+# shellcheck source=lib/core/common.sh
+. "$VMSSH_LIB/core/common.sh"
+# shellcheck source=lib/backends/contract.sh
+. "$VMSSH_LIB/backends/contract.sh"
+
+usage() {
+  cat <<'EOF'
+vmssh - one SSH entry point for every local hypervisor
+
+USAGE
+  vmssh status [ID] [--scan] [--json]   show aliases, or discover all backends
+  vmssh connect ID [--yes] [CMD...]     create the alias, start the VM, log in
+  vmssh ensure ID [--dry-run]           make the port forward exist, do not log in
+  vmssh sudo ID 'COMMAND'               run sudo in the guest, prompt on the host
+  vmssh provision ID [--yes]            install the key and askpass helper in the guest
+  vmssh remove ID [--force]             delete alias, keys and known_hosts entry
+  vmssh prune [--apply]                 list/remove aliases whose VM disappeared
+  vmssh uninstall                       remove everything vmssh created on the host
+  vmssh backends                        list backends found on this machine
+
+OPTIONS
+  --json        machine-readable output where supported
+  --dry-run     print what would change, change nothing
+  --yes         do not ask
+  --force       proceed even when it looks risky
+  -h, --help    this help
+  -V, --version print the version
+
+HOW IT FINDS VMs
+  Every backend scans its own hypervisor: vm-curator, manual QEMU with a QMP
+  socket, libvirt (session and system), quickemu, VirtualBox, Docker, Podman,
+  LXC/LXD, FreeBSD jails, VMware, Hyper-V, Parallels, UTM and bhyve. Nothing is
+  hardcoded: if the backend is installed, its machines show up.
+
+  An id is unique across backends. Two hypervisors can each have a VM called
+  "dev", so the second becomes "dev-2" instead of overwriting the first.
+
+ACCESS
+  forward  a loopback port forwarded to guest 22 (the default)
+  direct   the guest's own address, no forwarding
+  exec     no ssh; connect and sudo run inside the container or jail
+
+STATE
+  ~/.config/vmssh/        optional config
+  ~/.local/state/vmssh/   registry.tsv, known_hosts, backups, lock
+  ~/.ssh/config           one Host vm-<id> block per VM
+
+ENVIRONMENT
+  VMSSH_HOME, VMSSH_STATE, VMSSH_SSH_CONFIG, VMSSH_KEY_PREFIX,
+  VMSSH_PORT_MIN, VMSSH_PORT_MAX, VMSSH_USER_DEFAULT, VMSSH_ASKPASS_NAME
+
+EXIT CODES
+  0 success   1 failure   2 usage error
+EOF
+}
+
+# --------------------------------------------------------------- commands ----
+
+cmd_backends() {
+  local name label state mode
+  printf '%-14s %-9s %-7s %s\n' BACKEND STATUS ACCESS LABEL
+  for name in $(backend_names); do
+    label=$(be_call "$name" label 2>/dev/null || printf '%s\n' "$name")
+    if be_available "$name"; then state=available; else state=absent; fi
+    mode=$(be_access "$name")
+    printf '%-14s %-9s %-7s %s\n' "$name" "$state" "$mode" "$label"
+  done
+}
+
+# Resolve an id to a backend. The registry is authoritative; if the id is not
+# registered, every available backend is asked in turn.
+resolve_backend() {
+  local id=$1 backend
+  backend=$(registry_get "$id" backend)
+  if [ -n "$backend" ]; then
+    printf '%s\n' "$backend"
+    return 0
+  fi
+  for backend in $(backend_names); do
+    be_available "$backend" || continue
+    if be_call "$backend" resolve "$id" >/dev/null 2>&1; then
+      printf '%s\n' "$backend"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cmd_status() {
+  local id="" scan=0 json=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --scan) scan=1 ;;
+      --json) json=1 ;;
+      -*) die "unknown option: $arg" ;;
+      *) id=$arg ;;
+    esac
+  done
+
+  if [ "$scan" -eq 1 ]; then
+    refresh_registry
+    scan=0
+  fi
+
+  if [ -n "$id" ]; then
+    status_one "$(normalize_id "$id")" "$json"
+    return
+  fi
+
+  if [ "$json" -eq 1 ]; then
+    status_json_all
+  else
+    status_table
+  fi
+}
+
+status_table() {
+  local ids id port user vm fwd sshst backend access shown_port
+  mapfile -t ids < <(registry_ids)
+  if [ "${#ids[@]}" -eq 0 ]; then
+    log "no VMs registered. Run: vmssh status --scan"
+    return 0
+  fi
+  printf '%-22s %-7s %-7s %-11s %-4s %-8s %s\n' ID PORT USER VM FWD SSH BACKEND
+  for id in "${ids[@]}"; do
+    port=$(registry_get "$id" port)
+    user=$(registry_get "$id" user)
+    backend=$(registry_get "$id" backend)
+    access=$(vm_access "$id")
+    vm=$(vm_state "$id")
+    fwd=no
+    shown_port=$port
+    case "$access" in
+      exec)
+        # No ssh and no forward: the port and the forward column would be noise.
+        fwd=-
+        shown_port=-
+        ;;
+      direct)
+        fwd=-
+        shown_port=$(vm_endpoint_port "$id")
+        ;;
+      *)
+        [ -n "$port" ] && port_on_loopback "$port" && fwd=yes
+        ;;
+    esac
+    sshst=$(ssh_state "$id" "$port" "$vm" "$fwd" "$access")
+    printf '%-22s %-7s %-7s %-11s %-4s %-8s %s\n' \
+      "$id" "${shown_port:--}" "${user:--}" "$vm" "$fwd" "$sshst" "$backend"
+  done
+}
+
+status_json_all() {
+  local ids id first=1
+  mapfile -t ids < <(registry_ids)
+  printf '['
+  for id in "${ids[@]}"; do
+    [ "$first" -eq 1 ] || printf ','
+    first=0
+    status_json_one "$id"
+  done
+  printf ']\n'
+}
+
+status_json_one() {
+  local id=$1 port user backend vm fwd sshst ask key access shown_port
+  port=$(registry_get "$id" port)
+  user=$(registry_get "$id" user)
+  backend=$(registry_get "$id" backend)
+  key=$(registry_get "$id" key)
+  access=$(vm_access "$id")
+  vm=$(vm_state "$id")
+  fwd=no
+  shown_port=$port
+  case "$access" in
+    exec) fwd=-; shown_port=- ;;
+    direct) fwd=-; shown_port=$(vm_endpoint_port "$id") ;;
+    *) [ -n "$port" ] && port_on_loopback "$port" && fwd=yes ;;
+  esac
+  sshst=$(ssh_state "$id" "$port" "$vm" "$fwd" "$access")
+  ask=$(askpass_state "$id" "$sshst")
+  printf '{"id":"%s","access":"%s","port":"%s","user":"%s","backend":"%s","vm":"%s","forward":"%s","ssh":"%s","askpass":"%s","key":"%s","alias":"%s"}' \
+    "$id" "$access" "${shown_port:--}" "$user" "$backend" "$vm" "$fwd" "$sshst" "$ask" "$key" "vm-$id"
+}
+
+status_one() {
+  local id=$1 json=$2 port user backend key vm fwd sshst ask library access shown_port
+  if [ -z "$(registry_get "$id" id)" ]; then
+    # Not registered yet: ask the backends, and register it if one claims it.
+    if resolve_backend "$id" >/dev/null 2>&1; then
+      refresh_registry >/dev/null 2>&1
+    fi
+  fi
+  if [ -z "$(registry_get "$id" id)" ]; then
+    die "unknown VM: $id"
+  fi
+
+  if [ "$json" -eq 1 ]; then
+    status_json_one "$id"
+    printf '\n'
+    return
+  fi
+
+  port=$(registry_get "$id" port)
+  user=$(registry_get "$id" user)
+  backend=$(registry_get "$id" backend)
+  key=$(registry_get "$id" key)
+  library=$(registry_get "$id" library)
+  access=$(vm_access "$id")
+  vm=$(vm_state "$id")
+  fwd=no
+  shown_port=$port
+  case "$access" in
+    exec) fwd=-; shown_port=- ;;
+    direct) fwd=-; shown_port=$(vm_endpoint_port "$id") ;;
+    *) [ -n "$port" ] && port_on_loopback "$port" && fwd=yes ;;
+  esac
+  sshst=$(ssh_state "$id" "$port" "$vm" "$fwd" "$access")
+  ask=$(askpass_state "$id" "$sshst")
+
+  printf 'id:       %s\n' "$id"
+  printf 'alias:    vm-%s\n' "$id"
+  printf 'backend:  %s\n' "$backend"
+  printf 'access:   %s\n' "$access"
+  printf 'library:  %s\n' "${library:--}"
+  printf 'port:     %s\n' "${shown_port:--}"
+  printf 'user:     %s\n' "${user:--}"
+  printf 'vm:       %s\n' "$vm"
+  printf 'forward:  %s\n' "$fwd"
+  printf 'ssh:      %s\n' "$sshst"
+  printf 'askpass:  %s\n' "$ask"
+  printf 'key:      %s\n' "${key:--}"
+}
+
+# Every ssh call goes through here so all of them read the config vmssh writes,
+# not whatever ~/.ssh/config happens to contain. Without this, a VM whose alias
+# lives only in VMSSH_SSH_CONFIG looks unreachable.
+vm_ssh() {
+  local id=$1
+  shift
+  ssh -F "$VMSSH_SSH_CONFIG" \
+    -o UserKnownHostsFile="$VMSSH_KNOWN_HOSTS" \
+    -o StrictHostKeyChecking=no \
+    -o LogLevel=ERROR \
+    "vm-$id" "$@"
+}
+
+vm_state() {
+  local id=$1 backend
+  backend=$(registry_get "$id" backend)
+  [ -n "$backend" ] || { printf 'unknown\n'; return; }
+  if be_call "$backend" running "$id" >/dev/null 2>&1; then
+    printf 'running\n'
+  else
+    printf 'stopped\n'
+  fi
+}
+
+# The access mode lives in the registry, but a backend can change it between
+# runs (an upgraded backend, a container that became direct). A backend that
+# declares a mode has the last word; one that does not leaves the registry
+# value alone, so an entry written by an older vmssh still reads as forward.
+vm_access() {
+  local id=$1 backend access
+  backend=$(registry_get "$id" backend)
+  access=$(registry_get "$id" access)
+  if [ -n "$backend" ] && command -v "be_${backend}_access" >/dev/null 2>&1; then
+    be_access "$backend"
+    return
+  fi
+  printf '%s\n' "${access:-forward}"
+}
+
+# "HOST<TAB>PORT" for direct mode. An empty answer is a hard error: a block
+# with an empty HostName is worse than no block, because ssh then tries the
+# alias name itself and fails slowly.
+vm_endpoint() {
+  local id=$1 backend host port
+  backend=$(registry_get "$id" backend)
+  [ -n "$backend" ] || return 1
+  command -v "be_${backend}_endpoint" >/dev/null 2>&1 ||
+    { warn "$backend has no endpoint support" >&2; return 1; }
+  IFS=$'\t' read -r host port <<<"$(be_call "$backend" endpoint "$id" 2>/dev/null)"
+  [ -n "$host" ] || { warn "$backend could not resolve an address for $id" >&2; return 1; }
+  [ -n "$port" ] || port=22
+  printf '%s\t%s\n' "$host" "$port"
+}
+
+# The port a direct-mode guest is reached on, taken from the block already on
+# disk. Asking the backend instead would be honest but slow: vmrun -wait can
+# block for minutes, and status must stay instant.
+vm_endpoint_port() {
+  local id=$1
+  ssh_block_get "$id" Port
+}
+
+ssh_state() {
+  local id=$1 port=$2 vm=$3 fwd=$4 access=${5:-forward}
+  case "$access" in
+    exec)
+      # No ssh at all; the guest is reached by exec. Nothing to probe.
+      printf 'exec\n'
+      return
+      ;;
+    direct)
+      if [ "$vm" != running ]; then
+        printf 'no-vm\n'
+        return
+      fi
+      if vm_ssh "$id" -o BatchMode=yes -o ConnectTimeout=1 true >/dev/null 2>&1; then
+        printf 'ok\n'
+      else
+        printf 'fail\n'
+      fi
+      return
+      ;;
+  esac
+  if [ "$vm" != running ]; then
+    printf 'no-vm\n'
+    return
+  fi
+  if [ "$fwd" != yes ]; then
+    printf 'no-forward\n'
+    return
+  fi
+  if [ -z "$port" ]; then
+    printf 'no-port\n'
+    return
+  fi
+  if vm_ssh "$id" -o BatchMode=yes -o ConnectTimeout=1 true >/dev/null 2>&1; then
+    printf 'ok\n'
+  else
+    printf 'fail\n'
+  fi
+}
+
+askpass_state() {
+  local id=$1 sshst=${2:-unknown}
+  local name="${VMSSH_ASKPASS_NAME}"
+  # Only worth asking when ssh already answered; a second failing connection
+  # would just double the timeout for no new information.
+  if [ "$sshst" != ok ]; then
+    printf 'no\n'
+    return
+  fi
+  if vm_ssh "$id" -o BatchMode=yes -o ConnectTimeout=1 \
+    "test -x \"\$HOME/.local/bin/$name\"" >/dev/null 2>&1; then
+    printf 'yes\n'
+  else
+    printf 'no\n'
+  fi
+}
+
+# Ask every available backend what it has, then reconcile the registry. Ids are
+# made unique, existing entries keep their port and key, and entries whose VM
+# vanished are marked but not deleted (prune does that).
+refresh_registry() {
+  local backend id state library existing native
+  local -a seen=()
+
+  for backend in $(backend_names); do
+    be_available "$backend" || continue
+    while IFS=$'\t' read -r id state library; do
+      [ -n "$id" ] || continue
+      id=$(slugify "$id")
+      [ -n "$id" ] || continue
+      # The backend's own name for this VM. It can differ from the registry id
+      # once a suffix is added, and it is what the backend answers to later.
+      native=$id
+
+      # A different backend already owns this name. The id must stay unique,
+      # but renaming the newcomer is friendlier than confusing two "dev": the
+      # first one discovered keeps the plain name and later ones are suffixed.
+      # Comparing ids alone is not enough, because the same backend must be
+      # allowed to re-register its own VM under the same id.
+      existing=$(registry_get "$id" backend)
+      if [ -n "$existing" ] && [ "$existing" != "$backend" ]; then
+        id=$(unique_id "$id")
+      fi
+      [ -n "$id" ] || continue
+
+      local key port user headless endpoint access
+      key=$(registry_get "$id" key)
+      port=$(registry_get "$id" port)
+      user=$(registry_get "$id" user)
+      headless=$(registry_get "$id" headless)
+      endpoint=$(registry_get "$id" endpoint)
+      access=$(be_access "$backend")
+
+      [ -n "$key" ] || key=$(vm_key_file "$id")
+      [ -n "$user" ] || user=${VMSSH_USER_DEFAULT:-$(whoami)}
+      [ -n "$headless" ] || headless=no
+      [ -n "$endpoint" ] || endpoint=$access
+      [ -n "$access" ] || access=forward
+
+      registry_set "$id" "$backend" "user" "$library" "$port" "$user" "$key" "$headless" "$endpoint" "$native" "$access"
+      seen+=("$id")
+    done < <(be_call "$backend" list 2>/dev/null)
+  done
+
+  log "registered ${#seen[@]} VM(s)"
+}
+
+cmd_ensure() {
+  local id="" dry=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry=1 ;;
+      -*) die "unknown option: $arg" ;;
+      *) id=$arg ;;
+    esac
+  done
+  [ -n "$id" ] || die "ensure needs an id"
+  id=$(normalize_id "$id")
+
+  with_lock
+  local backend port user key headless endpoint access library
+  backend=$(resolve_backend "$id") || die "unknown VM: $id"
+  access=$(be_access "$backend")
+  port=$(registry_get "$id" port)
+  user=$(registry_get "$id" user)
+  key=$(registry_get "$id" key)
+  headless=$(registry_get "$id" headless)
+  endpoint=$(registry_get "$id" endpoint)
+  library=$(registry_get "$id" library)
+
+  [ -n "$user" ] || user=${VMSSH_USER_DEFAULT:-$(whoami)}
+  [ -n "$headless" ] || headless=no
+  [ -n "$endpoint" ] || endpoint=$access
+  [ -n "$key" ] || key=$(vm_key_file "$id")
+
+  if [ "$access" = exec ]; then
+    # Nothing to prepare: no sshd, no alias, no key distribution.
+    log "$id is reached by exec through $backend; there is nothing to ensure"
+    release_lock
+    return 0
+  fi
+
+  generate_key "$id"
+
+  if [ "$access" = direct ]; then
+    local host dport endpoint_line
+    endpoint_line=$(vm_endpoint "$id") || {
+      release_lock
+      die "$backend could not resolve an address for $id"
+    }
+    IFS=$'\t' read -r host dport <<<"$endpoint_line"
+    [ -n "$host" ] || { release_lock; die "$backend returned no address for $id"; }
+    [ -n "$dport" ] || dport=22
+    if [ "$dry" -eq 1 ]; then
+      printf 'would write HostName %s Port %s (backend %s, direct)\n' "$host" "$dport" "$backend"
+      release_lock
+      return 0
+    fi
+    ssh_block_write "$id" "$dport" "$user" "$key" "$endpoint" "$host" ""
+    registry_set "$id" "$backend" "user" "$library" \
+      "" "$user" "$(registry_get "$id" key)" "$headless" "$endpoint" "" "$access"
+    release_lock
+    printf '%s\n' "vm-$id"
+    return 0
+  fi
+
+  if [ -z "$port" ]; then
+    port=$(find_free_port)
+    log "allocated port $port for $id"
+  fi
+
+  if [ "$dry" -eq 1 ]; then
+    printf 'would bind 127.0.0.1:%s -> %s:22 (backend %s)\n' "$port" "$id" "$backend"
+    release_lock
+    return 0
+  fi
+
+  if ! port_on_loopback "$port"; then
+    # A backend may legitimately have no forwarding API (libvirt without QMP,
+    # a VM that is stopped). The alias is still worth writing; the port simply
+    # will not be live until the backend can create it.
+    if command -v "be_${backend}_ensure_forward" >/dev/null 2>&1; then
+      be_call "$backend" ensure_forward "$id" "$port" 2>/dev/null ||
+        warn "$backend could not open the forward for $id; the alias is still usable once the VM is up"
+    else
+      warn "$backend has no forwarding support; writing the alias anyway"
+    fi
+    log "forward 127.0.0.1:$port -> $id:22"
+  fi
+
+  ssh_block_write "$id" "$port" "$user" "$key" "$endpoint" "127.0.0.1" ""
+  registry_set "$id" "$backend" "user" "$library" \
+    "$port" "$user" "$(registry_get "$id" key)" "$headless" "$endpoint" "$(registry_get "$id" native)" "$access"
+  release_lock
+  printf '%s\n' "vm-$id"
+}
+
+# Run a command inside an exec-mode guest. The backend replaces the process, so
+# the terminal belongs to it and no output goes through the core.
+vm_exec() {
+  local id=$1 backend
+  shift
+  backend=$(registry_get "$id" backend)
+  [ -n "$backend" ] || die "unknown VM: $id"
+  be_call "$backend" exec "$id" "$@"
+}
+
+cmd_connect() {
+  local id="" yes=0 arg opts=1
+  local -a run=()
+  for arg in "$@"; do
+    if [ "$opts" -eq 1 ]; then
+      case "$arg" in
+        --) opts=0; continue ;;
+        --yes) yes=1; continue ;;
+      esac
+      if [ -z "$id" ]; then
+        case "$arg" in
+          -*) die "unknown option: $arg" ;;
+        esac
+      fi
+    fi
+    # Everything after the id is the command to run in the guest. That is what
+    # makes connect usable with exec-mode guests, which have no shell worth
+    # attaching to a test harness. "--" makes it unambiguous for anything that
+    # looks like a flag.
+    if [ -n "$id" ]; then
+      run+=("$arg")
+      continue
+    fi
+    id=$arg
+  done
+  [ -n "$id" ] || die "connect needs an id"
+  id=$(normalize_id "$id")
+
+  local backend vm access
+  backend=$(resolve_backend "$id") || die "unknown VM: $id"
+  access=$(be_access "$backend")
+
+  if ! be_call "$backend" running "$id" >/dev/null 2>&1; then
+    log "starting $id"
+    be_call "$backend" start "$id" || die "could not start $id"
+  fi
+
+  if [ "$access" = exec ]; then
+    exec 9>&- 2>/dev/null || true
+    # A real backend execs and never returns; a stub returns, and its status is
+    # the command's status.
+    vm_exec "$id" ${run[@]+"${run[@]}"}
+    exit $?
+  fi
+
+  cmd_ensure "$id" >/dev/null
+
+  if ! vm_ssh "$id" -o BatchMode=yes -o ConnectTimeout=5 true >/dev/null 2>&1; then
+    log "ssh is not answering yet; waiting for the guest to come up"
+    if ! wait_for_ssh "$id"; then
+      print_guest_hints "$id"
+      exit 1
+    fi
+  fi
+
+  exec ssh -F "$VMSSH_SSH_CONFIG" -o LogLevel=ERROR "vm-$id" ${run[@]+"${run[@]}"}
+}
+
+wait_for_ssh() {
+  local id=$1 i=0
+  while [ "$i" -lt 30 ]; do
+    if vm_ssh "$id" -o BatchMode=yes -o ConnectTimeout=1 true >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+    i=$((i + 1))
+  done
+  return 1
+}
+
+print_guest_hints() {
+  local id=$1 key pub
+  key=$(registry_get "$id" key)
+  if [ -f "$key.pub" ]; then
+    pub=$(<"$key.pub")
+  else
+    pub="(missing $key.pub)"
+  fi
+  cat >&2 <<EOF
+vmssh: ssh did not come up for $id.
+In the VM console:
+  sudo systemctl enable --now ssh
+  mkdir -p ~/.ssh && chmod 700 ~/.ssh
+  echo '$pub' >> ~/.ssh/authorized_keys
+  chmod 600 ~/.ssh/authorized_keys
+Then: vmssh connect $id
+When ssh works: vmssh provision $id
+EOF
+}
+
+cmd_sudo() {
+  local id="" cmd="" arg positional=()
+  for arg in "$@"; do
+    case "$arg" in
+      -*) die "unknown option: $arg" ;;
+      *) positional+=("$arg") ;;
+    esac
+  done
+  [ "${#positional[@]}" -ge 2 ] || die "usage: vmssh sudo ID 'COMMAND'"
+  id=$(normalize_id "${positional[0]}")
+  cmd="${positional[*]:1}"
+
+  local backend access
+  backend=$(resolve_backend "$id") || die "unknown VM: $id"
+  access=$(be_access "$backend")
+
+  if [ "$access" = exec ]; then
+    # Same channel as connect: the password prompt would need a tty in the
+    # container, so pass it straight through and let sudo decide.
+    exec 9>&- 2>/dev/null || true
+    vm_exec "$id" sudo -A "$cmd"
+    die "sudo in $id failed"
+  fi
+
+  local askpass
+  askpass=$(askpass_script)
+  if [ ! -x "$askpass" ]; then
+    write_askpass_script >/dev/null || die "cannot write askpass helper"
+  fi
+
+  SUDO_ASKPASS="$askpass" vm_ssh "$id" -t "sudo -A $cmd"
+}
+
+cmd_provision() {
+  local id="" yes=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --yes) yes=1 ;;
+      -*) die "unknown option: $arg" ;;
+      *) id=$arg ;;
+    esac
+  done
+  [ -n "$id" ] || die "provision needs an id"
+  id=$(normalize_id "$id")
+
+  local backend
+  backend=$(resolve_backend "$id") || die "unknown VM: $id"
+  if [ "$(be_access "$backend")" = exec ]; then
+    log "$id is reached by exec through $backend; there is no key to install"
+    return 0
+  fi
+
+  local key pub user
+  key=$(registry_get "$id" key)
+  [ -n "$key" ] || key=$(vm_key_file "$id")
+  [ -f "$key.pub" ] || die "missing key for $id; run: vmssh ensure $id"
+  pub=$(<"$key.pub")
+  user=$(registry_get "$id" user)
+
+  if ! vm_ssh "$id" -o BatchMode=yes -o ConnectTimeout=5 true >/dev/null 2>&1; then
+    die "ssh to vm-$id does not work yet; connect once and install the key manually"
+  fi
+
+  vm_ssh "$id" "
+    set -e
+    mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+    grep -qxF '$pub' ~/.ssh/authorized_keys || echo '$pub' >> ~/.ssh/authorized_keys
+  "
+  log "key installed for $user@$id"
+
+  # Copy the askpass helper into the guest so sudo works there with a dialog on
+  # this display, without ever writing the password to disk.
+  local helper remote
+  helper=$(askpass_script)
+  remote="\$HOME/.local/bin/$VMSSH_ASKPASS_NAME"
+  vm_ssh "$id" "mkdir -p ~/.local/bin"
+  if [ -x "$helper" ]; then
+    vm_ssh "$id" "cat > '$remote' && chmod 700 '$remote'" <"$helper"
+    log "askpass helper installed in guest"
+  fi
+}
+
+cmd_remove() {
+  local id="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      --force) : ;;
+      -*) die "unknown option: $arg" ;;
+      *) id=$arg ;;
+    esac
+  done
+  [ -n "$id" ] || die "remove needs an id"
+  id=$(normalize_id "$id")
+
+  with_lock
+  local key
+  key=$(registry_get "$id" key)
+  ssh_block_delete "$id"
+  if [ -n "$key" ]; then
+    rm -f "$key" "$key.pub"
+  fi
+  local port
+  port=$(registry_get "$id" port)
+  if [ -f "$VMSSH_KNOWN_HOSTS" ] && [ -n "$port" ]; then
+    ssh-keygen -R "[127.0.0.1]:$port" -f "$VMSSH_KNOWN_HOSTS" >/dev/null 2>&1 || true
+  fi
+  registry_delete "$id"
+  release_lock
+  log "removed vm-$id"
+}
+
+cmd_prune() {
+  local apply=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply=1 ;;
+      -*) die "unknown option: $arg" ;;
+      *) die "unexpected argument: $arg" ;;
+    esac
+  done
+
+  local id backend alive native
+  mapfile -t ids < <(registry_ids)
+  for id in "${ids[@]}"; do
+    backend=$(registry_get "$id" backend)
+    alive=no
+    # Ask the backend for its current inventory instead of its directory: a
+    # directory lookup can succeed with empty output, which would make a dead
+    # VM look alive forever.
+    if be_available "$backend"; then
+      native=$(registry_get "$id" native)
+      [ -n "$native" ] || native=$id
+      if be_call "$backend" list 2>/dev/null | awk -F'\t' -v id="$native" '$1 == id { f = 1 } END { exit !f }'; then
+        alive=yes
+      fi
+    fi
+    if [ "$alive" = no ]; then
+      if [ "$apply" -eq 1 ]; then
+        cmd_remove "$id" --force
+      else
+        printf 'orphan: %s (backend %s)\n' "$id" "$backend"
+      fi
+    fi
+  done
+  [ "$apply" -eq 1 ] || log "dry run; pass --apply to remove"
+}
+
+cmd_uninstall() {
+  local yes=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --yes) yes=1 ;;
+      -*) die "unknown option: $arg" ;;
+    esac
+  done
+  if [ "$yes" -eq 0 ]; then
+    printf 'This removes every vm-* alias, key and the registry. Continue? [s/N] ' >&2
+    read -r answer || answer=n
+    case "$answer" in
+      s|S|y|Y) ;;
+      *) die "cancelled" ;;
+    esac
+  fi
+
+  local id
+  mapfile -t ids < <(registry_ids)
+  for id in "${ids[@]}"; do
+    cmd_remove "$id" --force
+  done
+  mapfile -t ids < <(ssh_aliases)
+  for id in "${ids[@]}"; do
+    ssh_block_delete "$id"
+  done
+  rm -rf "$VMSSH_STATE"
+  log "uninstalled"
+}
+
+# ------------------------------------------------------------------- main ----
+
+[ "$#" -gt 0 ] || { usage; exit 2; }
+
+command=$1
+shift
+
+case "$command" in
+  -h|--help|help) usage; exit 0 ;;
+  -V|--version) printf 'vmssh %s\n' "$VERSION"; exit 0 ;;
+esac
+
+registry_init
+load_backends
+
+case "$command" in
+  status) cmd_status "$@" ;;
+  connect) cmd_connect "$@" ;;
+  ensure) cmd_ensure "$@" ;;
+  sudo) cmd_sudo "$@" ;;
+  provision) cmd_provision "$@" ;;
+  remove) cmd_remove "$@" ;;
+  prune) cmd_prune "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  backends) cmd_backends ;;
+  *)
+    log "vmssh: unknown command: $command"
+    usage >&2
+    exit 2
+    ;;
+esac

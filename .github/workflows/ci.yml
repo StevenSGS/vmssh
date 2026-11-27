@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: bats (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian
+            image: debian:stable-slim
+          - name: alpine
+            image: alpine:latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies (Debian)
+        if: matrix.name == 'debian'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bats shellcheck git ca-certificates python3 openssh-client \
+            iproute2 bash
+
+      - name: Install dependencies (Alpine)
+        if: matrix.name == 'alpine'
+        run: |
+          apk add --no-cache bats shellcheck git ca-certificates python3 \
+            bash openssh-keygen openssh-client util-linux iproute2
+
+      - name: Shellcheck
+        run: shellcheck -s bash bin/vmssh lib/core/*.sh lib/backends/*.sh
+
+      - name: Run tests
+        run: bats tests/*.bats
+
+  install:
+    name: installer is idempotent
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install twice into a temporary prefix
+        run: |
+          ./install.sh --prefix "$RUNNER_TEMP"
+          ./install.sh --prefix "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/bin/vmssh"
+          "$RUNNER_TEMP/bin/vmssh" --version
+
+      - name: Uninstall removes what it installed
+        run: |
+          ./install.sh --prefix "$RUNNER_TEMP" --uninstall
+          test ! -e "$RUNNER_TEMP/bin/vmssh"
